@@ -1,11 +1,17 @@
 // ESP32 environment monitor
-// MQ2 gas sensor + buzzer + HC-SR501 PIR motion sensor.
+// MQ2 gas + buzzer + PIR motion + DHT22 temperature/humidity.
+
+#include <DHT.h>
 
 #define MQ2_PIN     34
+#define DHT_PIN     4
+#define DHT_TYPE    DHT22
 #define PIR_PIN     27
 #define BUZZER_PIN  25
 
 const int GAS_THRESHOLD = 2000;
+
+DHT dht(DHT_PIN, DHT_TYPE);
 
 void buzz(unsigned int ms) {
   digitalWrite(BUZZER_PIN, HIGH);
@@ -31,13 +37,18 @@ void setup() {
   pinMode(BUZZER_PIN, OUTPUT);
   digitalWrite(BUZZER_PIN, LOW);
   pinMode(PIR_PIN, INPUT);
+
+  dht.begin();
 }
 
 void loop() {
-  int gas = analogRead(MQ2_PIN);
-  bool motion = digitalRead(PIR_PIN) == HIGH;
+  float humidity = dht.readHumidity();
+  float tempDht  = dht.readTemperature();
+  int   gas      = analogRead(MQ2_PIN);
+  bool  motion   = digitalRead(PIR_PIN) == HIGH;
 
-  Serial.printf("gas=%d motion=%s\n", gas, motion ? "YES" : "no");
+  Serial.printf("T=%.1fC H=%.0f%% gas=%d motion=%s\n",
+                tempDht, humidity, gas, motion ? "YES" : "no");
 
   if (gas > GAS_THRESHOLD) {
     buzzPattern(3, 120, 80);
