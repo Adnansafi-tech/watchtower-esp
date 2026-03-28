@@ -1,9 +1,10 @@
 // ESP32 environment monitor
-// refactor: pull all sensor readings into a single Reading struct,
-// switch loop() to non-blocking millis() timing instead of delay().
+// adds 128x64 SSD1306 OLED on the same I2C bus as the BMP280.
 
 #include <Wire.h>
 #include <Adafruit_BMP280.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
 #include <DHT.h>
 
 // --- Pins ---
@@ -12,8 +13,13 @@
 #define DHT_TYPE    DHT22
 #define PIR_PIN     27
 #define BUZZER_PIN  25
-#define I2C_SDA     21
-#define I2C_SCL     22
+#define OLED_SDA    21
+#define OLED_SCL    22
+
+// --- OLED ---
+#define OLED_W 128
+#define OLED_H 64
+#define OLED_ADDR 0x3C
 
 // --- Thresholds / intervals ---
 const int  GAS_THRESHOLD = 2000;
@@ -22,9 +28,11 @@ const unsigned long ALERT_COOLDOWN_MS  = 5UL * 60UL * 1000UL; // 5 min
 
 // --- Globals ---
 Adafruit_BMP280 bmp;
+Adafruit_SSD1306 display(OLED_W, OLED_H, &Wire, -1);
 DHT dht(DHT_PIN, DHT_TYPE);
 
 bool bmpOK = false;
+bool oledOK = false;
 
 struct Reading {
   float tempBmp;
@@ -58,6 +66,11 @@ void buzzPattern(int beeps, unsigned int onMs, unsigned int offMs) {
   }
 }
 
+String fmt(float v, int decimals = 1) {
+  if (isnan(v)) return "--";
+  return String(v, decimals);
+}
+
 void readSensors() {
   if (bmpOK) {
     current.tempBmp = bmp.readTemperature();
@@ -71,9 +84,32 @@ void readSensors() {
 }
 
 float bestTemp() {
-  // prefer DHT, fall back to BMP if DHT didn't read
   if (!isnan(current.tempDht)) return current.tempDht;
   return current.tempBmp;
+}
+
+void updateOLED() {
+  if (!oledOK) return;
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+
+  display.setCursor(0, 0);
+  display.println("ESP32 monitor");
+
+  display.setCursor(0, 12);
+  display.printf("T:%s C  H:%s%%\n", fmt(bestTemp()).c_str(), fmt(current.humidity, 0).c_str());
+
+  display.setCursor(0, 24);
+  display.printf("P:%s hPa\n", fmt(current.pressure, 0).c_str());
+
+  display.setCursor(0, 36);
+  display.printf("Gas:%4d %s\n", current.gas, current.gas > GAS_THRESHOLD ? "!!" : "  ");
+
+  display.setCursor(0, 48);
+  display.printf("PIR:%s", current.motion ? "YES" : "no ");
+
+  display.display();
 }
 
 void checkAlerts() {
@@ -94,12 +130,6 @@ void checkAlerts() {
   }
 }
 
-void printReadings() {
-  Serial.printf("T=%.1fC H=%.0f%% P=%.1fhPa gas=%d motion=%s\n",
-                bestTemp(), current.humidity, current.pressure,
-                current.gas, current.motion ? "YES" : "no");
-}
-
 // ---------- Setup / Loop ----------
 
 void setup() {
@@ -112,7 +142,19 @@ void setup() {
   digitalWrite(BUZZER_PIN, LOW);
   pinMode(PIR_PIN, INPUT);
 
-  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.begin(OLED_SDA, OLED_SCL);
+
+  if (display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
+    oledOK = true;
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.println("Booting...");
+    display.display();
+  } else {
+    Serial.println("OLED not found");
+  }
 
   if (bmp.begin(0x76)) {
     bmpOK = true;
@@ -121,6 +163,8 @@ void setup() {
   }
 
   dht.begin();
+
+  buzzPattern(2, 60, 60); // boot chime
 }
 
 void loop() {
@@ -129,7 +173,7 @@ void loop() {
   if (now - lastSensorRead >= SENSOR_INTERVAL_MS) {
     lastSensorRead = now;
     readSensors();
-    printReadings();
+    updateOLED();
     checkAlerts();
   }
 }
