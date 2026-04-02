@@ -1,11 +1,16 @@
 // ESP32 environment monitor
-// adds 128x64 SSD1306 OLED on the same I2C bus as the BMP280.
+// connect to home WiFi, show the IP on the OLED.
 
+#include <WiFi.h>
 #include <Wire.h>
 #include <Adafruit_BMP280.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <DHT.h>
+
+// --- WiFi ---
+const char* ssid = "Adnan safi";
+const char* password = "adnan900";
 
 // --- Pins ---
 #define MQ2_PIN     34
@@ -24,7 +29,7 @@
 // --- Thresholds / intervals ---
 const int  GAS_THRESHOLD = 2000;
 const unsigned long SENSOR_INTERVAL_MS = 2000;
-const unsigned long ALERT_COOLDOWN_MS  = 5UL * 60UL * 1000UL; // 5 min
+const unsigned long ALERT_COOLDOWN_MS  = 5UL * 60UL * 1000UL;
 
 // --- Globals ---
 Adafruit_BMP280 bmp;
@@ -95,7 +100,8 @@ void updateOLED() {
   display.setTextSize(1);
 
   display.setCursor(0, 0);
-  display.println("ESP32 monitor");
+  display.print("IP ");
+  display.println(WiFi.localIP());
 
   display.setCursor(0, 12);
   display.printf("T:%s C  H:%s%%\n", fmt(bestTemp()).c_str(), fmt(current.humidity, 0).c_str());
@@ -164,7 +170,18 @@ void setup() {
 
   dht.begin();
 
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println();
+  Serial.println("WiFi: " + WiFi.localIP().toString());
+
   buzzPattern(2, 60, 60); // boot chime
+
+  Serial.println("Ready");
 }
 
 void loop() {
