@@ -1,7 +1,9 @@
 // ESP32 environment monitor
-// connect to home WiFi, show the IP on the OLED.
+// add a tiny web server with a /api/state JSON endpoint so I can
+// pull readings from another machine.
 
 #include <WiFi.h>
+#include <WebServer.h>
 #include <Wire.h>
 #include <Adafruit_BMP280.h>
 #include <Adafruit_GFX.h>
@@ -35,6 +37,7 @@ const unsigned long ALERT_COOLDOWN_MS  = 5UL * 60UL * 1000UL;
 Adafruit_BMP280 bmp;
 Adafruit_SSD1306 display(OLED_W, OLED_H, &Wire, -1);
 DHT dht(DHT_PIN, DHT_TYPE);
+WebServer server(80);
 
 bool bmpOK = false;
 bool oledOK = false;
@@ -136,6 +139,22 @@ void checkAlerts() {
   }
 }
 
+// ---------- Web ----------
+
+void handleState() {
+  String json = "{";
+  json += "\"temp\":" + (isnan(bestTemp()) ? String("null") : String(bestTemp(), 2)) + ",";
+  json += "\"hum\":"  + (isnan(current.humidity) ? String("null") : String(current.humidity, 1)) + ",";
+  json += "\"pres\":" + (isnan(current.pressure) ? String("null") : String(current.pressure, 1)) + ",";
+  json += "\"gas\":"  + String(current.gas) + ",";
+  json += "\"motion\":" + String(current.motion ? "true" : "false") + ",";
+  json += "\"gasThreshold\":" + String(GAS_THRESHOLD) + ",";
+  json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
+  json += "\"uptime\":" + String(millis());
+  json += "}";
+  server.send(200, "application/json", json);
+}
+
 // ---------- Setup / Loop ----------
 
 void setup() {
@@ -179,12 +198,17 @@ void setup() {
   Serial.println();
   Serial.println("WiFi: " + WiFi.localIP().toString());
 
+  server.on("/api/state", handleState);
+  server.begin();
+
   buzzPattern(2, 60, 60); // boot chime
 
   Serial.println("Ready");
 }
 
 void loop() {
+  server.handleClient();
+
   unsigned long now = millis();
 
   if (now - lastSensorRead >= SENSOR_INTERVAL_MS) {
