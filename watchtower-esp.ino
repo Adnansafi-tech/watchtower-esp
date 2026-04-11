@@ -1,6 +1,5 @@
 // ESP32 environment monitor
-// add a tiny web server with a /api/state JSON endpoint so I can
-// pull readings from another machine.
+// add an HTML dashboard at / with live cards that poll /api/state.
 
 #include <WiFi.h>
 #include <WebServer.h>
@@ -139,7 +138,59 @@ void checkAlerts() {
   }
 }
 
-// ---------- Web ----------
+// ---------- Web dashboard ----------
+
+const char INDEX_HTML[] PROGMEM = R"HTML(
+<!doctype html>
+<html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>ESP32 Monitor</title>
+<style>
+:root{color-scheme:dark}
+body{font-family:system-ui,sans-serif;background:#0b0f17;color:#e8eef7;margin:0;padding:24px;max-width:980px;margin:auto}
+h1{margin:0 0 8px;font-weight:600}
+.sub{color:#8a96a8;margin-bottom:24px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:24px}
+.card{background:#141a26;border:1px solid #1f2937;border-radius:12px;padding:16px}
+.card .lbl{color:#8a96a8;font-size:12px;text-transform:uppercase;letter-spacing:.06em}
+.card .val{font-size:28px;font-weight:600;margin-top:4px}
+.card.alert{border-color:#ef4444;background:#2a1414}
+.card.ok{border-color:#10b981}
+</style></head>
+<body>
+<h1>ESP32 Environment Monitor</h1>
+<div class="sub" id="sub">connecting...</div>
+
+<div class="grid">
+  <div class="card" id="c-temp"><div class="lbl">Temperature</div><div class="val"><span id="temp">--</span> °C</div></div>
+  <div class="card" id="c-hum"><div class="lbl">Humidity</div><div class="val"><span id="hum">--</span> %</div></div>
+  <div class="card"><div class="lbl">Pressure</div><div class="val"><span id="pres">--</span> hPa</div></div>
+  <div class="card" id="c-gas"><div class="lbl">Gas (MQ2)</div><div class="val"><span id="gas">--</span></div></div>
+  <div class="card" id="c-pir"><div class="lbl">Motion</div><div class="val"><span id="pir">--</span></div></div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+async function refresh(){
+  try{
+    const r=await fetch('/api/state');
+    const d=await r.json();
+    $('temp').textContent=isFinite(d.temp)?d.temp.toFixed(1):'--';
+    $('hum').textContent=isFinite(d.hum)?d.hum.toFixed(0):'--';
+    $('pres').textContent=isFinite(d.pres)?d.pres.toFixed(0):'--';
+    $('gas').textContent=d.gas;
+    $('pir').textContent=d.motion?'DETECTED':'clear';
+    $('c-gas').className='card '+(d.gas>d.gasThreshold?'alert':'ok');
+    $('c-pir').className='card '+(d.motion?'alert':'ok');
+    $('sub').textContent='IP '+d.ip+' • uptime '+Math.floor(d.uptime/1000)+'s';
+  }catch(e){$('sub').textContent='lost connection';}
+}
+setInterval(refresh,2000);refresh();
+</script></body></html>
+)HTML";
+
+void handleRoot() {
+  server.send_P(200, "text/html", INDEX_HTML);
+}
 
 void handleState() {
   String json = "{";
@@ -198,6 +249,7 @@ void setup() {
   Serial.println();
   Serial.println("WiFi: " + WiFi.localIP().toString());
 
+  server.on("/",          handleRoot);
   server.on("/api/state", handleState);
   server.begin();
 
