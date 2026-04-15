@@ -1,5 +1,6 @@
 // ESP32 environment monitor
-// add an HTML dashboard at / with live cards that poll /api/state.
+// add an "armed" mode + a buzzer test button. when disarmed, motion
+// is reported but doesn't trigger any alerts.
 
 #include <WiFi.h>
 #include <WebServer.h>
@@ -52,6 +53,7 @@ struct Reading {
 };
 Reading current{NAN, NAN, NAN, NAN, 0, false, 0};
 
+bool armed = true; // when true, motion triggers an alert
 unsigned long lastSensorRead = 0;
 unsigned long lastGasAlert = 0;
 unsigned long lastMotionAlert = 0;
@@ -115,7 +117,7 @@ void updateOLED() {
   display.printf("Gas:%4d %s\n", current.gas, current.gas > GAS_THRESHOLD ? "!!" : "  ");
 
   display.setCursor(0, 48);
-  display.printf("PIR:%s", current.motion ? "YES" : "no ");
+  display.printf("PIR:%s  %s", current.motion ? "YES" : "no ", armed ? "ARMED" : "off");
 
   display.display();
 }
@@ -129,10 +131,10 @@ void checkAlerts() {
       Serial.printf("ALERT gas=%d\n", current.gas);
     }
   }
-  if (current.motion) {
+  if (current.motion && armed) {
     if (now - lastMotionAlert > ALERT_COOLDOWN_MS) {
       lastMotionAlert = now;
-      buzz(60);
+      buzzPattern(1, 60, 0);
       Serial.println("ALERT motion");
     }
   }
@@ -155,6 +157,10 @@ h1{margin:0 0 8px;font-weight:600}
 .card .val{font-size:28px;font-weight:600;margin-top:4px}
 .card.alert{border-color:#ef4444;background:#2a1414}
 .card.ok{border-color:#10b981}
+.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+button{background:#1f2937;color:#e8eef7;border:1px solid #374151;border-radius:8px;padding:8px 14px;cursor:pointer;font-size:14px}
+button:hover{background:#374151}
+button.on{background:#10b981;border-color:#10b981;color:#06281e}
 </style></head>
 <body>
 <h1>ESP32 Environment Monitor</h1>
@@ -166,6 +172,11 @@ h1{margin:0 0 8px;font-weight:600}
   <div class="card"><div class="lbl">Pressure</div><div class="val"><span id="pres">--</span> hPa</div></div>
   <div class="card" id="c-gas"><div class="lbl">Gas (MQ2)</div><div class="val"><span id="gas">--</span></div></div>
   <div class="card" id="c-pir"><div class="lbl">Motion</div><div class="val"><span id="pir">--</span></div></div>
+</div>
+
+<div class="row" style="margin-bottom:16px">
+  <button id="armBtn">...</button>
+  <button id="buzzBtn">Test buzzer</button>
 </div>
 
 <script>
@@ -181,9 +192,13 @@ async function refresh(){
     $('pir').textContent=d.motion?'DETECTED':'clear';
     $('c-gas').className='card '+(d.gas>d.gasThreshold?'alert':'ok');
     $('c-pir').className='card '+(d.motion?'alert':'ok');
+    $('armBtn').textContent=d.armed?'Armed (click to disarm)':'Disarmed (click to arm)';
+    $('armBtn').className=d.armed?'on':'';
     $('sub').textContent='IP '+d.ip+' • uptime '+Math.floor(d.uptime/1000)+'s';
   }catch(e){$('sub').textContent='lost connection';}
 }
+$('armBtn').onclick=async()=>{await fetch('/api/arm',{method:'POST'});refresh();};
+$('buzzBtn').onclick=()=>fetch('/api/buzz',{method:'POST'});
 setInterval(refresh,2000);refresh();
 </script></body></html>
 )HTML";
@@ -199,11 +214,22 @@ void handleState() {
   json += "\"pres\":" + (isnan(current.pressure) ? String("null") : String(current.pressure, 1)) + ",";
   json += "\"gas\":"  + String(current.gas) + ",";
   json += "\"motion\":" + String(current.motion ? "true" : "false") + ",";
+  json += "\"armed\":" + String(armed ? "true" : "false") + ",";
   json += "\"gasThreshold\":" + String(GAS_THRESHOLD) + ",";
   json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
   json += "\"uptime\":" + String(millis());
   json += "}";
   server.send(200, "application/json", json);
+}
+
+void handleArm() {
+  armed = !armed;
+  server.send(200, "application/json", String("{\"armed\":") + (armed ? "true" : "false") + "}");
+}
+
+void handleBuzz() {
+  buzzPattern(2, 80, 80);
+  server.send(200, "application/json", "{\"ok\":true}");
 }
 
 // ---------- Setup / Loop ----------
@@ -251,6 +277,8 @@ void setup() {
 
   server.on("/",          handleRoot);
   server.on("/api/state", handleState);
+  server.on("/api/arm",   HTTP_POST, handleArm);
+  server.on("/api/buzz",  HTTP_POST, handleBuzz);
   server.begin();
 
   buzzPattern(2, 60, 60); // boot chime
