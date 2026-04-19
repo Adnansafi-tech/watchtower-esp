@@ -1,6 +1,6 @@
 // ESP32 environment monitor
-// add an "armed" mode + a buzzer test button. when disarmed, motion
-// is reported but doesn't trigger any alerts.
+// keep a 30-minute history ring buffer (60 buckets, one per 30s) and
+// stream it in /api/state so the dashboard can draw line charts.
 
 #include <WiFi.h>
 #include <WebServer.h>
@@ -28,10 +28,12 @@ const char* password = "adnan900";
 #define OLED_H 64
 #define OLED_ADDR 0x3C
 
-// --- Thresholds / intervals ---
+// --- Thresholds ---
 const int  GAS_THRESHOLD = 2000;
+const unsigned long ALERT_COOLDOWN_MS = 5UL * 60UL * 1000UL; // 5 min per alert type
 const unsigned long SENSOR_INTERVAL_MS = 2000;
-const unsigned long ALERT_COOLDOWN_MS  = 5UL * 60UL * 1000UL;
+const unsigned long HISTORY_INTERVAL_MS = 30000;             // 30s per history bucket
+const size_t HISTORY_LEN = 60;                               // 60 buckets => 30 min window
 
 // --- Globals ---
 Adafruit_BMP280 bmp;
@@ -53,7 +55,14 @@ struct Reading {
 };
 Reading current{NAN, NAN, NAN, NAN, 0, false, 0};
 
-bool armed = true; // when true, motion triggers an alert
+// Ring buffer for chart history
+struct HistPoint { float tempC; float hum; float pressure; int gas; bool motion; unsigned long ts; };
+HistPoint history[HISTORY_LEN];
+size_t histHead = 0;
+size_t histCount = 0;
+unsigned long lastHistory = 0;
+
+bool armed = true;
 unsigned long lastSensorRead = 0;
 unsigned long lastGasAlert = 0;
 unsigned long lastMotionAlert = 0;
@@ -95,6 +104,19 @@ void readSensors() {
 float bestTemp() {
   if (!isnan(current.tempDht)) return current.tempDht;
   return current.tempBmp;
+}
+
+void pushHistory() {
+  HistPoint p;
+  p.tempC = bestTemp();
+  p.hum = current.humidity;
+  p.pressure = current.pressure;
+  p.gas = current.gas;
+  p.motion = current.motion;
+  p.ts = current.ts;
+  history[histHead] = p;
+  histHead = (histHead + 1) % HISTORY_LEN;
+  if (histCount < HISTORY_LEN) histCount++;
 }
 
 void updateOLED() {
@@ -161,6 +183,10 @@ h1{margin:0 0 8px;font-weight:600}
 button{background:#1f2937;color:#e8eef7;border:1px solid #374151;border-radius:8px;padding:8px 14px;cursor:pointer;font-size:14px}
 button:hover{background:#374151}
 button.on{background:#10b981;border-color:#10b981;color:#06281e}
+canvas{background:#141a26;border:1px solid #1f2937;border-radius:12px;width:100%;height:180px;display:block}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:16px}
+.chart-wrap h3{margin:0 0 6px;font-size:13px;font-weight:500;color:#cbd5e1}
+.chart-wrap .legend{font-size:11px;color:#8a96a8;margin-bottom:6px}
 </style></head>
 <body>
 <h1>ESP32 Environment Monitor</h1>
@@ -179,6 +205,13 @@ button.on{background:#10b981;border-color:#10b981;color:#06281e}
   <button id="buzzBtn">Test buzzer</button>
 </div>
 
+<div class="charts">
+  <div class="chart-wrap"><h3>Temperature (°C)</h3><canvas id="ch-temp"></canvas></div>
+  <div class="chart-wrap"><h3>Humidity (%)</h3><canvas id="ch-hum"></canvas></div>
+  <div class="chart-wrap"><h3>Pressure (hPa)</h3><canvas id="ch-pres"></canvas></div>
+  <div class="chart-wrap"><h3>Gas (MQ2 raw) <span class="legend">— red dashed = threshold</span></h3><canvas id="ch-gas"></canvas></div>
+</div>
+
 <script>
 const $=id=>document.getElementById(id);
 async function refresh(){
@@ -195,7 +228,52 @@ async function refresh(){
     $('armBtn').textContent=d.armed?'Armed (click to disarm)':'Disarmed (click to arm)';
     $('armBtn').className=d.armed?'on':'';
     $('sub').textContent='IP '+d.ip+' • uptime '+Math.floor(d.uptime/1000)+'s';
+    const h=d.history;
+    drawSeries('ch-temp', h.map(p=>p.t),  '#10b981');
+    drawSeries('ch-hum',  h.map(p=>p.h),  '#3b82f6');
+    drawSeries('ch-pres', h.map(p=>p.p),  '#a78bfa');
+    drawSeries('ch-gas',  h.map(p=>p.g),  '#f59e0b', d.gasThreshold);
   }catch(e){$('sub').textContent='lost connection';}
+}
+function drawSeries(id, values, color, threshold){
+  const c=$(id),ctx=c.getContext('2d');
+  const w=c.clientWidth,hh=c.clientHeight;c.width=w;c.height=hh;
+  ctx.clearRect(0,0,w,hh);
+  const pad=28;
+  const finite=values.filter(v=>isFinite(v));
+  if(!finite.length){
+    ctx.fillStyle='#6b7280';ctx.font='12px system-ui';
+    ctx.fillText('collecting data...',pad,hh/2);
+    return;
+  }
+  let lo=Math.min(...finite), hi=Math.max(...finite);
+  if(threshold!==undefined){hi=Math.max(hi,threshold);lo=Math.min(lo,0);}
+  if(hi-lo<0.5)hi=lo+1;
+  const span=hi-lo;
+  lo-=span*0.08; hi+=span*0.08;
+  const x=i=>pad+i*(w-2*pad)/(values.length-1||1);
+  const y=v=>hh-pad-(v-lo)/(hi-lo)*(hh-2*pad);
+  // axes
+  ctx.strokeStyle='#1f2937';ctx.lineWidth=1;
+  ctx.beginPath();ctx.moveTo(pad,pad);ctx.lineTo(pad,hh-pad);ctx.lineTo(w-pad,hh-pad);ctx.stroke();
+  // y labels
+  ctx.fillStyle='#6b7280';ctx.font='10px system-ui';
+  ctx.fillText(hi.toFixed(1),2,pad+8);
+  ctx.fillText(lo.toFixed(1),2,hh-pad);
+  // threshold
+  if(threshold!==undefined){
+    ctx.strokeStyle='#ef4444';ctx.setLineDash([4,4]);ctx.beginPath();
+    ctx.moveTo(pad,y(threshold));ctx.lineTo(w-pad,y(threshold));ctx.stroke();ctx.setLineDash([]);
+  }
+  // line
+  ctx.strokeStyle=color;ctx.lineWidth=2;ctx.beginPath();
+  let started=false;
+  values.forEach((v,i)=>{
+    if(!isFinite(v))return;
+    const X=x(i),Y=y(v);
+    if(!started){ctx.moveTo(X,Y);started=true;}else ctx.lineTo(X,Y);
+  });
+  ctx.stroke();
 }
 $('armBtn').onclick=async()=>{await fetch('/api/arm',{method:'POST'});refresh();};
 $('buzzBtn').onclick=()=>fetch('/api/buzz',{method:'POST'});
@@ -217,8 +295,18 @@ void handleState() {
   json += "\"armed\":" + String(armed ? "true" : "false") + ",";
   json += "\"gasThreshold\":" + String(GAS_THRESHOLD) + ",";
   json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
-  json += "\"uptime\":" + String(millis());
-  json += "}";
+  json += "\"uptime\":" + String(millis()) + ",";
+  json += "\"history\":[";
+  for (size_t i = 0; i < histCount; i++) {
+    size_t idx = (histHead + HISTORY_LEN - histCount + i) % HISTORY_LEN;
+    HistPoint& p = history[idx];
+    if (i) json += ",";
+    json += "{\"t\":" + (isnan(p.tempC) ? String("null") : String(p.tempC, 2));
+    json += ",\"h\":" + (isnan(p.hum) ? String("null") : String(p.hum, 1));
+    json += ",\"p\":" + (isnan(p.pressure) ? String("null") : String(p.pressure, 1));
+    json += ",\"g\":" + String(p.gas) + "}";
+  }
+  json += "]}";
   server.send(200, "application/json", json);
 }
 
@@ -296,5 +384,10 @@ void loop() {
     readSensors();
     updateOLED();
     checkAlerts();
+  }
+
+  if (now - lastHistory >= HISTORY_INTERVAL_MS) {
+    lastHistory = now;
+    pushHistory();
   }
 }
