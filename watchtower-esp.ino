@@ -1,7 +1,3 @@
-// ESP32 environment monitor
-// keep a 30-minute history ring buffer (60 buckets, one per 30s) and
-// stream it in /api/state so the dashboard can draw line charts.
-
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Wire.h>
@@ -9,10 +5,16 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <DHT.h>
+#include <WiFiClientSecure.h>
+#include <UniversalTelegramBot.h>
 
 // --- WiFi ---
 const char* ssid = "Adnan safi";
 const char* password = "adnan900";
+
+// --- Telegram ---
+const char* TELEGRAM_BOT_TOKEN = "8764286087:AAEqsW81joDMaP7F9f9W-_AXyJ2bFz-Yk2U";
+const char* TELEGRAM_CHAT_ID   = "8188582135";
 
 // --- Pins ---
 #define MQ2_PIN     34
@@ -40,6 +42,8 @@ Adafruit_BMP280 bmp;
 Adafruit_SSD1306 display(OLED_W, OLED_H, &Wire, -1);
 DHT dht(DHT_PIN, DHT_TYPE);
 WebServer server(80);
+WiFiClientSecure tgClient;
+UniversalTelegramBot bot(TELEGRAM_BOT_TOKEN, tgClient);
 
 bool bmpOK = false;
 bool oledOK = false;
@@ -62,10 +66,15 @@ size_t histHead = 0;
 size_t histCount = 0;
 unsigned long lastHistory = 0;
 
-bool armed = true;
+bool armed = true; // when true, motion triggers Telegram alert
 unsigned long lastSensorRead = 0;
 unsigned long lastGasAlert = 0;
 unsigned long lastMotionAlert = 0;
+
+// Cross-task alert flags (main loop sets, telegram task drains)
+volatile bool pendingAlertGas = false;
+volatile bool pendingAlertMotion = false;
+volatile int pendingAlertGasValue = 0;
 
 // ---------- Helpers ----------
 
@@ -150,14 +159,15 @@ void checkAlerts() {
     buzzPattern(3, 120, 80);
     if (now - lastGasAlert > ALERT_COOLDOWN_MS) {
       lastGasAlert = now;
-      Serial.printf("ALERT gas=%d\n", current.gas);
+      pendingAlertGasValue = current.gas;
+      pendingAlertGas = true;
     }
   }
   if (current.motion && armed) {
     if (now - lastMotionAlert > ALERT_COOLDOWN_MS) {
       lastMotionAlert = now;
       buzzPattern(1, 60, 0);
-      Serial.println("ALERT motion");
+      pendingAlertMotion = true;
     }
   }
 }
@@ -320,14 +330,56 @@ void handleBuzz() {
   server.send(200, "application/json", "{\"ok\":true}");
 }
 
+// ---------- Telegram polling (runs on core 0 in its own task) ----------
+
+void telegramTask(void* param) {
+  // Wait a bit so WiFi is fully up before first SSL handshake
+  vTaskDelay(pdMS_TO_TICKS(3000));
+  while (true) {
+    if (WiFi.status() == WL_CONNECTED &&
+        String(TELEGRAM_BOT_TOKEN).indexOf("PUT_") < 0) {
+      // 1. Drain pending alerts first
+      if (pendingAlertGas) {
+        pendingAlertGas = false;
+        bot.sendMessage(TELEGRAM_CHAT_ID,
+          "⚠️ Gas alert! MQ2=" + String(pendingAlertGasValue) +
+          " (threshold " + String(GAS_THRESHOLD) + ")", "");
+      }
+      if (pendingAlertMotion) {
+        pendingAlertMotion = false;
+        bot.sendMessage(TELEGRAM_CHAT_ID, "🚶 Motion detected (system armed)", "");
+      }
+      // 2. Poll for incoming commands
+      int n = bot.getUpdates(bot.last_message_received + 1);
+      while (n) {
+        for (int i = 0; i < n; i++) {
+          String chat = String(bot.messages[i].chat_id);
+          String text = bot.messages[i].text;
+          if (text == "/status" || text == "/readings") {
+            String r = "T: " + fmt(bestTemp()) + "C  H: " + fmt(current.humidity, 0) + "%\n";
+            r += "P: " + fmt(current.pressure, 0) + " hPa\n";
+            r += "Gas: " + String(current.gas) + (current.gas > GAS_THRESHOLD ? " ALERT" : "") + "\n";
+            r += "Motion: " + String(current.motion ? "YES" : "no") + "\n";
+            r += "Armed: " + String(armed ? "yes" : "no");
+            bot.sendMessage(chat, r, "");
+          } else if (text == "/arm")    { armed = true;  bot.sendMessage(chat, "Armed", ""); }
+          else if (text == "/disarm")   { armed = false; bot.sendMessage(chat, "Disarmed", ""); }
+          else if (text == "/buzz")     { buzzPattern(2, 80, 80); bot.sendMessage(chat, "Beeped", ""); }
+          else if (text == "/start" || text == "/help") {
+            bot.sendMessage(chat, "/status /arm /disarm /buzz", "");
+          }
+        }
+        n = bot.getUpdates(bot.last_message_received + 1);
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(2000)); // poll every 2s, but doesn't block loop()
+  }
+}
+
 // ---------- Setup / Loop ----------
 
 void setup() {
   Serial.begin(115200);
-  delay(200);
-  Serial.println();
-  Serial.println("ESP32 boot");
-
   pinMode(BUZZER_PIN, OUTPUT);
   digitalWrite(BUZZER_PIN, LOW);
   pinMode(PIR_PIN, INPUT);
@@ -360,8 +412,9 @@ void setup() {
     delay(500);
     Serial.print(".");
   }
-  Serial.println();
-  Serial.println("WiFi: " + WiFi.localIP().toString());
+  Serial.println("\nWiFi: " + WiFi.localIP().toString());
+
+  tgClient.setInsecure(); // skip CA verification; Telegram API uses LetsEncrypt and we operate on a trusted LAN
 
   server.on("/",          handleRoot);
   server.on("/api/state", handleState);
@@ -370,6 +423,9 @@ void setup() {
   server.begin();
 
   buzzPattern(2, 60, 60); // boot chime
+
+  // Telegram on core 0 (Arduino loop runs on core 1) so SSL handshakes don't starve the web server
+  xTaskCreatePinnedToCore(telegramTask, "telegram", 8192, NULL, 1, NULL, 0);
 
   Serial.println("Ready");
 }
