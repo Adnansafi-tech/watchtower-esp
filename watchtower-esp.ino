@@ -1,4 +1,5 @@
 #include <WiFi.h>
+#include <ArduinoOTA.h>
 #include <WebServer.h>
 #include <Wire.h>
 #include <Adafruit_BMP280.h>
@@ -414,6 +415,9 @@ void setup() {
   }
   Serial.println("\nWiFi: " + WiFi.localIP().toString());
 
+  ArduinoOTA.setHostname("esp32-adnan");
+  ArduinoOTA.begin();
+
   tgClient.setInsecure(); // skip CA verification; Telegram API uses LetsEncrypt and we operate on a trusted LAN
 
   server.on("/",          handleRoot);
@@ -431,6 +435,7 @@ void setup() {
 }
 
 void loop() {
+  ArduinoOTA.handle();
   server.handleClient();
 
   unsigned long now = millis();
